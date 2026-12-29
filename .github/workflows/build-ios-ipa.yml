@@ -1,0 +1,106 @@
+name: Build unsigned iOS IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [desktop-local-sync]
+
+permissions:
+  contents: read
+
+jobs:
+  ios:
+    runs-on: macos-26-intel
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
+
+      - name: Restore Rust build cache
+        id: rust-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            core/target
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: mobile-rust-${{ runner.os }}-${{ hashFiles('core/Cargo.lock', 'core/Cargo.toml', 'core/src/**/*.rs') }}
+
+      - name: Install XcodeGen
+        run: |
+          curl -fsSL -o /tmp/xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
+          unzip -q /tmp/xcodegen.zip -d /tmp
+          PREFIX=/tmp/xcodegen-install /tmp/xcodegen/install.sh
+          echo "/tmp/xcodegen-install/bin" >> "$GITHUB_PATH"
+
+      - name: Build core (device)
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          CORE="$GITHUB_WORKSPACE/core"
+          export RUSTFLAGS="--remap-path-prefix=$HOME=/h --remap-path-prefix=$HOME/.cargo=/cargo --remap-path-prefix=$HOME/.rustup=/rustup --remap-path-prefix=$CORE=/core"
+          export CFLAGS="-ffile-prefix-map=$HOME=/h" CXXFLAGS="-ffile-prefix-map=$HOME=/h"
+          export IPHONEOS_DEPLOYMENT_TARGET=17.0
+          PKG="$CORE/apple"
+          BUILD="$CORE/target/apple"
+          cd "$CORE"
+          # Full LTO of mono_core is very slow on the Intel runner; skip it for CI builds.
+          cargo build --release -p mono_core --target aarch64-apple-ios \
+            --config 'profile.release.lto=false' \
+            --config 'profile.release.codegen-units=16' \
+            --config 'profile.release.opt-level=2'
+          cargo build -p mono_core
+          mkdir -p "$BUILD/headers" "$PKG/Sources/MonochromeCore"
+          cargo run -q -p uniffi-bindgen -- generate --library target/debug/libmono_core.dylib --language swift --out-dir "$BUILD/gen"
+          cp "$BUILD/gen/MonoCoreFFI.h" "$BUILD/headers/"
+          cp "$BUILD/gen/MonoCoreFFI.modulemap" "$BUILD/headers/module.modulemap"
+          cp "$BUILD/gen/MonochromeCore.swift" "$PKG/Sources/MonochromeCore/"
+          rm -rf "$PKG/MonoCoreFFI.xcframework"
+          xcodebuild -create-xcframework \
+            -library target/aarch64-apple-ios/release/libmono_core.a -headers "$BUILD/headers" \
+            -output "$PKG/MonoCoreFFI.xcframework"
+
+      - name: Install Metal toolchain
+        run: |
+          xcodebuild -downloadComponent MetalToolchain
+          xcrun metal --version
+
+      - name: Archive
+        working-directory: ios
+        run: |
+          xcodegen generate
+          xcodebuild archive \
+            -project Monochrome.xcodeproj \
+            -scheme Monochrome \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/Monochrome.xcarchive" \
+            MARKETING_VERSION=1.0.1 \
+            CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO
+
+      - name: Package IPA
+        run: |
+          mkdir -p "$RUNNER_TEMP/ipa/Payload" dist
+          cp -R "$RUNNER_TEMP/Monochrome.xcarchive/Products/Applications/Monochrome.app" "$RUNNER_TEMP/ipa/Payload/"
+          (cd "$RUNNER_TEMP/ipa" && zip -qry "$GITHUB_WORKSPACE/dist/Monochrome-DesktopLocalSync-unsigned.ipa" Payload)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-ipa
+          path: dist/*.ipa
+          if-no-files-found: error
+
+      - name: Save Rust build cache
+        if: always() && steps.rust-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            core/target
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: mobile-rust-${{ runner.os }}-${{ hashFiles('core/Cargo.lock', 'core/Cargo.toml', 'core/src/**/*.rs') }}
